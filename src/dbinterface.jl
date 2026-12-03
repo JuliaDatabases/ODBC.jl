@@ -346,6 +346,19 @@ end
 
 @noinline truncatedvalue(name, len, elsize) = error("column $name: the driver returned a $len-byte value for a $(elsize - 1)-byte column buffer; pass `iterate_rows=true` to fetch it")
 
+# converts the `length(A)` variable-length values in a columnar buffer; a function barrier, so the loop is compiled for `T`
+function fillvalues!(A::Vector{T}, ::Type{S}, data, inds, elsize, name) where {T, S}
+    cur = 1
+    for j = 1:length(A)
+        @inbounds ind = inds[j]
+        # a truncated value reports its full length, which runs past its slot in `data`
+        (ind == API.SQL_NULL_DATA || 0 <= ind < elsize) || truncatedvalue(name, ind, elsize)
+        A[j] = ind == API.SQL_NULL_DATA ? missing : jlcast(S, unsafe_wrap(Array, pointer(data, cur), ind))
+        cur += elsize
+    end
+    return A
+end
+
 # takes a recently executed statement handle and handles any produced resultsets
 function Cursor(stmt; iterate_rows::Bool=false, ignore_driver_row_count::Bool=false, normalizenames::Bool=false, debug::Bool=false)
     rows = API.numrows(stmt)
@@ -416,19 +429,7 @@ function Cursor(stmt; iterate_rows::Bool=false, ignore_driver_row_count::Bool=fa
             ctype = binding.valuetype
             if ctype == API.SQL_C_CHAR || ctype == API.SQL_C_WCHAR || ctype == API.SQL_C_BINARY
                 T = types[i]
-                A = Vector{T}(undef, rowsfetched)
-                data = binding.value.buffer::Vector{UInt8}
-                inds = binding.strlen_or_indptr
-                cur = 1
-                elsize = columnsizes[i]
-                for j = 1:rowsfetched
-                    @inbounds ind = inds[j]
-                    # a truncated value reports its full length, which runs past its slot in `data`
-                    (ind == API.SQL_NULL_DATA || 0 <= ind < elsize) || truncatedvalue(names[i], ind, elsize)
-                    A[j] = ind == API.SQL_NULL_DATA ? missing : jlcast(Base.nonmissingtype(T), unsafe_wrap(Array, pointer(data, cur), ind))
-                    cur += elsize
-                end
-                columns[i] = A
+                columns[i] = fillvalues!(Vector{T}(undef, rowsfetched), Base.nonmissingtype(T), binding.value.buffer::Vector{UInt8}, binding.strlen_or_indptr, columnsizes[i], names[i])
             elseif ctype == API.SQL_C_TYPE_DATE || ctype == API.SQL_C_TYPE_TIME || ctype == API.SQL_C_TYPE_TIMESTAMP || ctype == API.SQL_C_GUID
                 specialize(binding.value.buffer) do data
                     T = types[i]
