@@ -408,6 +408,16 @@ DBInterface.execute(conn, "INSERT INTO big_decimal (`dec`) VALUES (1234567890123
 ret = DBInterface.execute(conn, "select * from big_decimal") |> columntable
 @test ret.dec[1] == d128"1.2345678901234567891e17"
 
+# a decimal with no integer digits is written with a leading 0, which the columnar buffer must hold
+DBInterface.execute(conn, "CREATE TABLE decimal_width (id INT, a DECIMAL(5,5), b DECIMAL(16,16) NOT NULL, c DECIMAL(3,1))")
+DBInterface.execute(conn, "INSERT INTO decimal_width VALUES (1, -0.12345, -0.1234567890123456, -99.9), (2, 0.5, 0.9999999999999999, NULL)")
+@test DBInterface.execute(conn, "select a, b, c from decimal_width") isa ODBC.Cursor{true}
+for kw in ((;), (iterate_rows=true,))
+    local ret = DBInterface.execute(conn, "select a, b, c from decimal_width order by id"; kw...) |> columntable
+    @test isequal(ret, (a=Union{Missing, Dec64}[d64"-0.12345", d64"0.5"], b=Dec64[d64"-0.1234567890123456", d64"0.9999999999999999"],
+        c=Union{Missing, Dec64}[d64"-99.9", missing]))
+end
+
 ret = ODBC.tables(conn, tablename="emp%") |> columntable
 @test ret.TABLE_NAME == ["Employee", "Employee2", "Employee_copy"]
 ret = ODBC.columns(conn, tablename="emp%", columnname="望研") |> columntable
