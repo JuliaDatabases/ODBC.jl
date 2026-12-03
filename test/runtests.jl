@@ -480,17 +480,6 @@ ret = DBInterface.execute(conn, "select * from big_params order by id") |> colum
     @test text == bigtext
 end
 
-# #337: a failing SQLGetData (here: no row fetched yet, 24000 from the driver manager) raises instead of returning garbage
-cursor = DBInterface.execute(conn, "select * from Employee"; iterate_rows=true)
-@test_throws ErrorException ODBC.getdata(cursor.stmt, 1, cursor.bindings[1])
-
-# #330/#334/#342/#333: ODBC.load of AbstractString, unsigned integer, all-missing and Float32/Float64 columns
-tbl = (a=[SubString("hello", 1, 3), SubString("world", 2, 4)], b=UInt8[1, 2], c=UInt16[3, 4], d=UInt32[5, 6], e=UInt64[7, 8],
-       f=[missing, missing], g=Float32[1.5, 2.5], h=Float64[3.5, 4.5])
-ODBC.load(tbl, conn, "load_types")
-ret = DBInterface.execute(conn, "select * from load_types") |> columntable
-@test isequal(ret, (a=["hel", "orl"], b=Int8[1, 2], c=Int16[3, 4], d=Int32[5, 6], e=Int64[7, 8], f=[missing, missing], g=Float32[1.5, 2.5], h=[3.5, 4.5]))
-
 # TIME values keep their fractional seconds (SQL_TIME_STRUCT has none), and times that are not a time of day raise
 DBInterface.execute(conn, "CREATE TABLE time_check (id INT, t TIME(6), u TIME NOT NULL)")
 DBInterface.execute(conn, "INSERT INTO time_check VALUES (1, '12:34:56.789123', '00:00:00'), (2, '23:59:59.999999', '23:59:59'), (3, NULL, '08:00:00')")
@@ -508,6 +497,17 @@ end
 for bad in (b"", b"12", b"12:3", b"123:00:00", b"12:00:00.", b"12:00:00 ", b"12:60:00", b"838:59:59")
     @test ODBC.parsetime(bad) === nothing
 end
+
+# #337: a failing SQLGetData (here: no row fetched yet, 24000 from the driver manager) raises instead of returning garbage
+cursor = DBInterface.execute(conn, "select * from Employee"; iterate_rows=true)
+@test_throws ErrorException ODBC.getdata(cursor.stmt, 1, cursor.bindings[1])
+
+# #330/#334/#342/#333: ODBC.load of AbstractString, unsigned integer, all-missing and Float32/Float64 columns
+tbl = (a=[SubString("hello", 1, 3), SubString("world", 2, 4)], b=UInt8[1, 2], c=UInt16[3, 4], d=UInt32[5, 6], e=UInt64[7, 8],
+       f=[missing, missing], g=Float32[1.5, 2.5], h=Float64[3.5, 4.5])
+ODBC.load(tbl, conn, "load_types")
+ret = DBInterface.execute(conn, "select * from load_types") |> columntable
+@test isequal(ret, (a=["hel", "orl"], b=Int8[1, 2], c=Int16[3, 4], d=Int32[5, 6], e=Int64[7, 8], f=[missing, missing], g=Float32[1.5, 2.5], h=[3.5, 4.5]))
 
 # strings and blobs round trip exactly in both fetch modes: empty values and NULs are data, not terminators
 DBInterface.execute(conn, "CREATE TABLE nul_check (id INT, s VARCHAR(20), t TEXT, b VARBINARY(10))")
