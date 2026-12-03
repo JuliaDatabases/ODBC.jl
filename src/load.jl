@@ -39,7 +39,10 @@ function sqltype(conn, T)
         end
         for jlT in BINDTYPES
             _, sqlT = bindtypes(jlT)
-            i = findfirst(==(sqlT), types.DATA_TYPE)
+            # an unsigned integer gets the driver's unsigned type of its width when there is one (MariaDB TINYINT
+            # UNSIGNED, SQL Server tinyint), else the wider SQL type it binds as
+            i = jlT <: Unsigned ? findfirst(j -> isequal(types.DATA_TYPE[j], unsignedsqltype(jlT)) && isequal(types.UNSIGNED_ATTRIBUTE[j], 1), eachindex(types.DATA_TYPE)) : nothing
+            i === nothing && (i = findfirst(==(sqlT), types.DATA_TYPE))
             for t in get(SQLTYPE_FALLBACKS, sqlT, ())
                 i === nothing || break
                 i = findfirst(==(t), types.DATA_TYPE)
@@ -55,6 +58,11 @@ function sqltype(conn, T)
     end
     return conn.types[loadtype(T)]
 end
+
+unsignedsqltype(::Type{UInt8}) = API.SQL_TINYINT
+unsignedsqltype(::Type{UInt16}) = API.SQL_SMALLINT
+unsignedsqltype(::Type{UInt32}) = API.SQL_INTEGER
+unsignedsqltype(::Type{UInt64}) = API.SQL_BIGINT
 
 checkdupnames(names) = length(unique(map(x->lowercase(String(x)), names))) == length(names) || error("duplicate case-insensitive column names detected; sqlite doesn't allow duplicate column names and treats them case insensitive")
 

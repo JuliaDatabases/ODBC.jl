@@ -499,7 +499,25 @@ tbl = (a=[SubString("hello", 1, 3), SubString("world", 2, 4)], b=UInt8[1, 2], c=
        f=[missing, missing], g=Float32[1.5, 2.5], h=Float64[3.5, 4.5])
 ODBC.load(tbl, conn, "load_types")
 ret = DBInterface.execute(conn, "select * from load_types") |> columntable
-@test isequal(ret, (a=["hel", "orl"], b=Int8[1, 2], c=Int16[3, 4], d=Int32[5, 6], e=Int64[7, 8], f=[missing, missing], g=Float32[1.5, 2.5], h=[3.5, 4.5]))
+@test isequal(ret, (a=["hel", "orl"], b=UInt8[1, 2], c=UInt16[3, 4], d=UInt32[5, 6], e=UInt64[7, 8], f=[missing, missing], g=Float32[1.5, 2.5], h=[3.5, 4.5]))
+# unsigned columns are created unsigned, so values past the signed range load (TINYINT failed at 200)
+tbl = (a=UInt8[200, 255], b=UInt16[40000, 65535], c=UInt32[3_000_000_000, typemax(UInt32)], d=UInt64[UInt64(2)^63, typemax(UInt64)])
+ODBC.load(tbl, conn, "load_unsigned")
+@test columntable(DBInterface.execute(conn, "select * from load_unsigned")) == tbl
+@test (DBInterface.execute(conn, "select ? as a, ? as b", (typemax(UInt16), typemax(UInt32))) |> columntable) == (a=[typemax(UInt16)], b=[typemax(UInt32)])
+# parameters declare a SQL type that holds every value of the unsigned type
+@test ODBC.bindtypes(UInt8(200)) == (ODBC.API.SQL_C_UTINYINT, ODBC.API.SQL_SMALLINT)
+@test ODBC.bindtypes(UInt16(40000)) == (ODBC.API.SQL_C_USHORT, ODBC.API.SQL_INTEGER)
+@test ODBC.bindtypes(UInt32(3_000_000_000)) == (ODBC.API.SQL_C_ULONG, ODBC.API.SQL_BIGINT)
+
+# unsigned columns read as unsigned integers: the signed C types wrapped values past typemax (TINYINT UNSIGNED 200 was -56)
+DBInterface.execute(conn, "CREATE TABLE unsigned_check (id INT, a TINYINT UNSIGNED, b SMALLINT UNSIGNED, c INT UNSIGNED, d BIGINT UNSIGNED, e TINYINT UNSIGNED NOT NULL)")
+DBInterface.execute(conn, "INSERT INTO unsigned_check VALUES (1, 200, 65535, 4294967295, 18446744073709551615, 255), (2, NULL, NULL, NULL, NULL, 0)")
+for kw in ((;), (iterate_rows=true,))
+    local ret = DBInterface.execute(conn, "select a, b, c, d, e from unsigned_check order by id"; kw...) |> columntable
+    @test isequal(ret, (a=Union{Missing, UInt8}[200, missing], b=Union{Missing, UInt16}[65535, missing],
+        c=Union{Missing, UInt32}[4294967295, missing], d=Union{Missing, UInt64}[18446744073709551615, missing], e=UInt8[255, 0]))
+end
 
 # unsigned columns read as unsigned integers: the signed C types wrapped values past typemax (TINYINT UNSIGNED 200 was -56)
 DBInterface.execute(conn, "CREATE TABLE unsigned_check (id INT, a TINYINT UNSIGNED, b SMALLINT UNSIGNED, c INT UNSIGNED, d BIGINT UNSIGNED, e TINYINT UNSIGNED NOT NULL)")
