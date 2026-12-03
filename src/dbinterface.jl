@@ -330,6 +330,20 @@ mutable struct Cursor{columnar, knownlength}
     metadata::Any
 end
 
+@noinline function rowerror(j, stmt)
+    diag = API.diagnostics(stmt)
+    error("row $j: the driver reported an error converting this row" * (isempty(diag) ? "" : "; " * diag))
+end
+
+# A row the driver could not convert has undefined values, so fail as a row-by-row fetch does. `status` holds the
+# row statuses of a block fetch (`nothing` if the driver has none) and `offset` counts rows fetched in earlier blocks.
+function checkrowstatus(stmt, status, n, offset=0)
+    status === nothing && return
+    j = findfirst(==(API.SQL_ROW_ERROR), view(status, 1:n))
+    j === nothing || rowerror(offset + j, stmt)
+    return
+end
+
 @noinline truncatedvalue(name, len, elsize) = error("column $name: the driver returned a $len-byte value for a $(elsize - 1)-byte column buffer; pass `iterate_rows=true` to fetch it")
 
 # takes a recently executed statement handle and handles any produced resultsets
@@ -389,9 +403,10 @@ function Cursor(stmt; iterate_rows::Bool=false, ignore_driver_row_count::Bool=fa
     if columnar && cols > 0
         # will be populated by call to SQLFetchScroll
         rowsfetchedref = API.setrowsfetched(stmt)
-        API.fetch(stmt)
+        status = API.fetchwithstatus(stmt, rowset)
         rowsfetched = rowsfetchedref[]
         debug && @show rowsfetched
+        checkrowstatus(stmt, status, rowsfetched)
         columns = Vector{AbstractVector}(undef, cols)
         for (i, binding) in enumerate(bindings)
             ctype = binding.valuetype
