@@ -386,6 +386,52 @@ end
 jlcast(::Type{Vector{UInt8}}, bytes) = copy(bytes)
 jlcast(::Type{String}, bytes) = String(bytes)
 
+# TIME columns are fetched as text, "hh:mm[:ss[.fffffffff]]", because SQL_TIME_STRUCT has no fractional seconds
+function jlcast(::Type{Time}, bytes)
+    t = parsetime(bytes)
+    t === nothing && throw(ArgumentError("TIME value \"$(String(copy(bytes)))\" is not a time of day between 00:00:00 and 23:59:59.999999999"))
+    return t
+end
+
+isdigitbyte(b) = UInt8('0') <= b <= UInt8('9')
+
+# the Time in `b`, or `nothing` if it is not a time of day; fractional digits past nanoseconds are dropped
+function parsetime(b)
+    n = length(b)
+    i = 1
+    h = 0
+    while i <= n && isdigitbyte(b[i])
+        i > 2 && return nothing
+        h = 10h + (b[i] - UInt8('0'))
+        i += 1
+    end
+    (i == 1 || i + 2 > n || b[i] != UInt8(':') || !isdigitbyte(b[i + 1]) || !isdigitbyte(b[i + 2])) && return nothing
+    m = 10 * (b[i + 1] - UInt8('0')) + (b[i + 2] - UInt8('0'))
+    i += 3
+    s = 0
+    if i <= n && b[i] == UInt8(':')
+        (i + 2 > n || !isdigitbyte(b[i + 1]) || !isdigitbyte(b[i + 2])) && return nothing
+        s = 10 * (b[i + 1] - UInt8('0')) + (b[i + 2] - UInt8('0'))
+        i += 3
+    end
+    ns = 0
+    if i <= n && b[i] == UInt8('.')
+        i += 1
+        digits = 0
+        while i <= n && isdigitbyte(b[i])
+            if digits < 9
+                ns = 10ns + (b[i] - UInt8('0'))
+                digits += 1
+            end
+            i += 1
+        end
+        digits == 0 && return nothing
+        ns *= 10^(9 - digits)
+    end
+    (i <= n || h > 23 || m > 59 || s > 59) && return nothing
+    return Time(Nanosecond(ns + 1_000_000_000 * (s + 60 * (m + 60 * h))))
+end
+
 # given the SQL type as described by the driver library
 # what is the C storage needed for data transfer, and
 # final Julia type (that may involve conversions from C layout)
@@ -424,7 +470,7 @@ function fetchtypes(x, prec)
     elseif x == API.SQL_TYPE_TIMESTAMP
         return (API.SQL_C_TYPE_TIMESTAMP, DateTime)
     elseif x == API.SQL_TYPE_TIME
-        return (API.SQL_C_TYPE_TIME, Time)
+        return (API.SQL_C_CHAR, Time)
     elseif x == API.SQL_GUID
         return (API.SQL_C_GUID, UUID)
     else

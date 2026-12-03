@@ -491,6 +491,24 @@ ODBC.load(tbl, conn, "load_types")
 ret = DBInterface.execute(conn, "select * from load_types") |> columntable
 @test isequal(ret, (a=["hel", "orl"], b=Int8[1, 2], c=Int16[3, 4], d=Int32[5, 6], e=Int64[7, 8], f=[missing, missing], g=Float32[1.5, 2.5], h=[3.5, 4.5]))
 
+# TIME values keep their fractional seconds (SQL_TIME_STRUCT has none), and times that are not a time of day raise
+DBInterface.execute(conn, "CREATE TABLE time_check (id INT, t TIME(6), u TIME NOT NULL)")
+DBInterface.execute(conn, "INSERT INTO time_check VALUES (1, '12:34:56.789123', '00:00:00'), (2, '23:59:59.999999', '23:59:59'), (3, NULL, '08:00:00')")
+for kw in ((;), (iterate_rows=true,))
+    local ret = DBInterface.execute(conn, "select t, u from time_check order by id"; kw...) |> columntable
+    @test isequal(ret, (t=Union{Missing, Time}[Time(12, 34, 56, 789, 123), Time(23, 59, 59, 999, 999), missing], u=Time[Time(0), Time(23, 59, 59), Time(8)]))
+end
+DBInterface.execute(conn, "INSERT INTO time_check VALUES (4, '-01:00:00', '24:00:00')")
+for kw in ((;), (iterate_rows=true,))
+    @test_throws ArgumentError DBInterface.execute(conn, "select t from time_check where id = 4"; kw...) |> columntable
+    @test_throws ArgumentError DBInterface.execute(conn, "select u from time_check where id = 4"; kw...) |> columntable
+end
+@test ODBC.parsetime(b"7:05") == Time(7, 5)
+@test ODBC.parsetime(b"01:02:03.1234567891") == Time(1, 2, 3, 123, 456, 789)
+for bad in (b"", b"12", b"12:3", b"123:00:00", b"12:00:00.", b"12:00:00 ", b"12:60:00", b"838:59:59")
+    @test ODBC.parsetime(bad) === nothing
+end
+
 # strings and blobs round trip exactly in both fetch modes: empty values and NULs are data, not terminators
 DBInterface.execute(conn, "CREATE TABLE nul_check (id INT, s VARCHAR(20), t TEXT, b VARBINARY(10))")
 DBInterface.execute(conn, "INSERT INTO nul_check VALUES (1, 'abc', REPEAT('x', 60000), X'610062'), (2, '', '', X''), (3, 'a\\0', 'x\\0\\0', X'00'), (4, NULL, NULL, NULL)")
