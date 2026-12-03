@@ -455,6 +455,19 @@ let u = UUID("99685768-257e-462e-a29f-e6902550f030"), g = ODBC.API.SQLGUID(u)
     @test sprint(show, g) == sprint(show, u)
 end
 
+# MariaDB returns invalid dates as stored (zero month or day, February 31); they raise instead of rolling over
+DBInterface.execute(conn, "SET SESSION sql_mode = 'ALLOW_INVALID_DATES'")
+DBInterface.execute(conn, "CREATE TABLE invalid_date_check (id INT, d DATE, t DATETIME)")
+DBInterface.execute(conn, "INSERT INTO invalid_date_check VALUES (1, '2020-01-02', '2020-01-02 03:04:05'), (2, NULL, NULL), (3, '2020-00-00', '2020-00-00 10:00:00'), (4, '2020-02-31', '2020-02-31 10:00:00')")
+DBInterface.execute(conn, "SET SESSION sql_mode = DEFAULT")
+for kw in ((;), (iterate_rows=true,))
+    @test isequal(columntable(DBInterface.execute(conn, "select d, t from invalid_date_check where id <= 2 order by id"; kw...)),
+        (d=[Date(2020, 1, 2), missing], t=[DateTime(2020, 1, 2, 3, 4, 5), missing]))
+    for id in (3, 4), col in ("d", "t")
+        @test_throws ArgumentError columntable(DBInterface.execute(conn, "select $col from invalid_date_check where id = $id"; kw...))
+    end
+end
+
 # #393/#356: string/binary parameters longer than 8000 bytes bind with ColumnSize = 0
 DBInterface.execute(conn, "CREATE TABLE big_params (id INT, t LONGTEXT CHARACTER SET utf8mb4, b LONGBLOB)")
 stmt = DBInterface.prepare(conn, "INSERT INTO big_params VALUES (?, ?, ?)")
