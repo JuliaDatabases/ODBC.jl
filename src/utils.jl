@@ -222,16 +222,18 @@ decimaldigits(b::Buffer) = specialize(decimaldigits, b.buffer)
 # returns (C type, SQL type) given an input julia value
 # so: for a julia value, what should the C buffer be for binding the variable
 # and what is the SQL type the driver should expect
+# An unsigned integer is declared as the next wider SQL type, which holds all its values: drivers that convert
+# parameters to their SQL type (psqlODBC) reject 65535 declared as SQL_SMALLINT. UInt64 has no wider integer type.
 bindtypes(x) = API.SQL_C_CHAR, API.SQL_VARCHAR
 bindtypes(x::Int16) = API.SQL_C_SSHORT, API.SQL_SMALLINT
-bindtypes(x::UInt16) = API.SQL_C_USHORT, API.SQL_SMALLINT
+bindtypes(x::UInt16) = API.SQL_C_USHORT, API.SQL_INTEGER
 bindtypes(x::Int32) = API.SQL_C_SLONG, API.SQL_INTEGER
-bindtypes(x::UInt32) = API.SQL_C_ULONG, API.SQL_INTEGER
+bindtypes(x::UInt32) = API.SQL_C_ULONG, API.SQL_BIGINT
 bindtypes(x::Float32) = API.SQL_C_FLOAT, API.SQL_REAL
 bindtypes(x::Float64) = API.SQL_C_DOUBLE, API.SQL_DOUBLE
 bindtypes(x::Bool) = API.SQL_C_BIT, API.SQL_BIT
 bindtypes(x::Int8) = API.SQL_C_STINYINT, API.SQL_TINYINT
-bindtypes(x::UInt8) = API.SQL_C_UTINYINT, API.SQL_TINYINT
+bindtypes(x::UInt8) = API.SQL_C_UTINYINT, API.SQL_SMALLINT
 bindtypes(x::Int64) = API.SQL_C_SBIGINT, API.SQL_BIGINT
 bindtypes(x::UInt64) = API.SQL_C_UBIGINT, API.SQL_BIGINT
 bindtypes(x::Vector{UInt8}) = API.SQL_C_BINARY, API.SQL_VARBINARY
