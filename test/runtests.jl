@@ -535,6 +535,28 @@ end
 # a value longer than its column buffer is reported, not read past the buffer
 @test occursin("6-byte value for a 5-byte column buffer", try ODBC.truncatedvalue(:s, 6, 6) catch e; e.msg end)
 
+# a value the driver cannot convert fails the columnar fetch, as it fails a row-by-row fetch, instead of reading as
+# whatever the buffer held: MariaDB TIME '25:00:00' does not fit SQL_TIME_STRUCT, and the block fetch returns SQL_SUCCESS
+# with the row marked SQL_ROW_ERROR
+DBInterface.execute(conn, "CREATE TABLE row_error_check (id INT, t TIME)")
+DBInterface.execute(conn, "INSERT INTO row_error_check VALUES (1, '05:00:00'), (2, '25:00:00'), (3, '06:00:00')")
+for kw in ((;), (iterate_rows=true,))
+    @test_throws Exception DBInterface.execute(conn, "select t from row_error_check order by id"; kw...) |> columntable
+end
+@test (DBInterface.execute(conn, "select t from row_error_check where id <> 2 order by id") |> columntable).t == [Time(5), Time(6)]
+# the row status check, with a stand-in statement
+struct StatusStatement end
+ODBC.API.diagnostics(::StatusStatement) = "22007: injected"
+@test ODBC.checkrowstatus(StatusStatement(), UInt16[0, 6, 0], 3) === nothing # SQL_ROW_SUCCESS_WITH_INFO rows are data
+@test ODBC.checkrowstatus(StatusStatement(), UInt16[0, 0, 5], 2) === nothing # statuses past the fetched rows are ignored
+@test ODBC.checkrowstatus(StatusStatement(), nothing, 3) === nothing
+err = try
+    ODBC.checkrowstatus(StatusStatement(), UInt16[0, 5, 5], 3, 10)
+catch e
+    e
+end
+@test err isa ErrorException && err.msg == "row 12: the driver reported an error converting this row; 22007: injected"
+
 # #385: DBInterface.execute(f, ...) closes the cursor through DBInterface.close!(::ODBC.Cursor)
 @test DBInterface.execute(columntable, conn, "select 1 as x").x == [1]
 stmt = DBInterface.prepare(conn, "select 2 as x")
