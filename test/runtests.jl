@@ -191,7 +191,7 @@ expected = (
   ID         = Union{Missing, Int32}[1, 2, 3, 4],
   OfficeNo   = Union{Missing, Int8}[1, 1, 1, 1],
   DeptNo     = Union{Missing, Int16}[2, 2, 2, 2],
-  EmpNo      = Union{Missing, Int64}[1301, 1422, 1567, 3200],
+  EmpNo      = Union{Missing, UInt64}[1301, 1422, 1567, 3200],
   Wage       = Union{Missing, Float32}[3.14, 3.14, 3.14, 3.14],
   Salary     = Union{Missing, Float64}[10000.5, 20000.25, 30000.0, 15000.5],
   Rate       = Union{Missing, Dec64}[d64"1.001", d64"2.002", d64"3.003", d64"2.5"],
@@ -490,6 +490,15 @@ tbl = (a=[SubString("hello", 1, 3), SubString("world", 2, 4)], b=UInt8[1, 2], c=
 ODBC.load(tbl, conn, "load_types")
 ret = DBInterface.execute(conn, "select * from load_types") |> columntable
 @test isequal(ret, (a=["hel", "orl"], b=Int8[1, 2], c=Int16[3, 4], d=Int32[5, 6], e=Int64[7, 8], f=[missing, missing], g=Float32[1.5, 2.5], h=[3.5, 4.5]))
+
+# unsigned columns read as unsigned integers: the signed C types wrapped values past typemax (TINYINT UNSIGNED 200 was -56)
+DBInterface.execute(conn, "CREATE TABLE unsigned_check (id INT, a TINYINT UNSIGNED, b SMALLINT UNSIGNED, c INT UNSIGNED, d BIGINT UNSIGNED, e TINYINT UNSIGNED NOT NULL)")
+DBInterface.execute(conn, "INSERT INTO unsigned_check VALUES (1, 200, 65535, 4294967295, 18446744073709551615, 255), (2, NULL, NULL, NULL, NULL, 0)")
+for kw in ((;), (iterate_rows=true,))
+    local ret = DBInterface.execute(conn, "select a, b, c, d, e from unsigned_check order by id"; kw...) |> columntable
+    @test isequal(ret, (a=Union{Missing, UInt8}[200, missing], b=Union{Missing, UInt16}[65535, missing],
+        c=Union{Missing, UInt32}[4294967295, missing], d=Union{Missing, UInt64}[18446744073709551615, missing], e=UInt8[255, 0]))
+end
 
 # strings and blobs round trip exactly in both fetch modes: empty values and NULs are data, not terminators
 DBInterface.execute(conn, "CREATE TABLE nul_check (id INT, s VARCHAR(20), t TEXT, b VARBINARY(10))")
