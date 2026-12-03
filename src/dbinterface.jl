@@ -364,7 +364,9 @@ function Cursor(stmt; iterate_rows::Bool=false, ignore_driver_row_count::Bool=fa
                 columnsizes[i] = 255
             end
             if sqltype == API.SQL_DECIMAL || sqltype == API.SQL_NUMERIC
-                columnsizes[i] += 3 # 3 bytes for \0 + sign + decimal point
+                # the precision counts digits only: add the sign, the decimal point, the leading 0 of a value with no
+                # integer digits (DECIMAL(5,5) -0.12345 is "-0.12345"), and \0
+                columnsizes[i] += 4
             elseif ctype == API.SQL_C_CHAR
                 # character column sizes count characters; UTF-8 takes up to 4 bytes each, plus \0
                 columnsizes[i] = 4 * columnsizes[i] + 1
