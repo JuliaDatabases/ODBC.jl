@@ -519,15 +519,6 @@ for kw in ((;), (iterate_rows=true,))
         c=Union{Missing, UInt32}[4294967295, missing], d=Union{Missing, UInt64}[18446744073709551615, missing], e=UInt8[255, 0]))
 end
 
-# unsigned columns read as unsigned integers: the signed C types wrapped values past typemax (TINYINT UNSIGNED 200 was -56)
-DBInterface.execute(conn, "CREATE TABLE unsigned_check (id INT, a TINYINT UNSIGNED, b SMALLINT UNSIGNED, c INT UNSIGNED, d BIGINT UNSIGNED, e TINYINT UNSIGNED NOT NULL)")
-DBInterface.execute(conn, "INSERT INTO unsigned_check VALUES (1, 200, 65535, 4294967295, 18446744073709551615, 255), (2, NULL, NULL, NULL, NULL, 0)")
-for kw in ((;), (iterate_rows=true,))
-    local ret = DBInterface.execute(conn, "select a, b, c, d, e from unsigned_check order by id"; kw...) |> columntable
-    @test isequal(ret, (a=Union{Missing, UInt8}[200, missing], b=Union{Missing, UInt16}[65535, missing],
-        c=Union{Missing, UInt32}[4294967295, missing], d=Union{Missing, UInt64}[18446744073709551615, missing], e=UInt8[255, 0]))
-end
-
 # strings and blobs round trip exactly in both fetch modes: empty values and NULs are data, not terminators
 DBInterface.execute(conn, "CREATE TABLE nul_check (id INT, s VARCHAR(20), t TEXT, b VARBINARY(10))")
 DBInterface.execute(conn, "INSERT INTO nul_check VALUES (1, 'abc', REPEAT('x', 60000), X'610062'), (2, '', '', X''), (3, 'a\\0', 'x\\0\\0', X'00'), (4, NULL, NULL, NULL)")
