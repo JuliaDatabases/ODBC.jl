@@ -527,6 +527,21 @@ const SQL_IS_INTEGER = -6
 const SQL_ATTR_ASYNC_ENABLE = 4
 const SQL_ASYNC_ENABLE_ON = 1
 
+function SQLColAttribute(stmt::Ptr{Cvoid}, i, field, num::Ref{SQLLEN})
+    @odbc(:SQLColAttributeW,
+        (Ptr{Cvoid}, SQLUSMALLINT, SQLUSMALLINT, Ptr{Cvoid}, SQLSMALLINT, Ptr{SQLSMALLINT}, Ref{SQLLEN}),
+        stmt, i, field, C_NULL, 0, C_NULL, num)
+end
+
+const SQL_DESC_UNSIGNED = 8
+
+# whether result column `i` holds unsigned numbers; drivers that can't tell are treated as signed
+function isunsigned(stmt::Handle, i)
+    num = Ref{SQLLEN}(0)
+    ret = SQLColAttribute(getptr(stmt), i, SQL_DESC_UNSIGNED, num)
+    return (ret == SQL_SUCCESS || ret == SQL_SUCCESS_WITH_INFO) && num[] != 0
+end
+
 function SQLSetStmtAttr(stmt::Ptr{Cvoid},attribute,value,value_length)
     @odbc(:SQLSetStmtAttrW,
         (Ptr{Cvoid},SQLINTEGER,SQLULEN,SQLINTEGER),

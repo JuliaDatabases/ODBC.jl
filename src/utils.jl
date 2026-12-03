@@ -47,6 +47,12 @@ end
         return f(x)
     elseif x isa Vector{Bool}
         return f(x)
+    elseif x isa Vector{UInt16}
+        return f(x)
+    elseif x isa Vector{UInt32}
+        return f(x)
+    elseif x isa Vector{UInt64}
+        return f(x)
     elseif x isa Vector{API.SQLDate}
         return f(x)
     elseif x isa Vector{API.SQLTimestamp}
@@ -100,6 +106,9 @@ mutable struct Buffer
         Vector{Int32},
         Vector{Int64},
         Vector{Bool},
+        Vector{UInt16},
+        Vector{UInt32},
+        Vector{UInt64},
         Vector{API.SQLDate},
         Vector{API.SQLTimestamp},
         Vector{API.SQLTime},
@@ -115,7 +124,6 @@ mutable struct Buffer
         Vector{Union{Missing, API.SQLTimestamp}},
         Vector{Union{Missing, API.SQLTime}},
         Vector{Union{Missing, API.SQLGUID}},
-        # unsigned integers only occur as parameter buffers (fetching uses the signed C types) (#334)
         Vector{Union{Missing, UInt8}},
         Vector{Union{Missing, UInt16}},
         Vector{Union{Missing, UInt32}},
@@ -142,6 +150,14 @@ mutable struct Buffer
             return new(newarray(Int32, nullable, rows))
         elseif ctype == API.SQL_C_SBIGINT
             return new(newarray(Int64, nullable, rows))
+        elseif ctype == API.SQL_C_UTINYINT
+            return new(newarray(UInt8, nullable, rows))
+        elseif ctype == API.SQL_C_USHORT
+            return new(newarray(UInt16, nullable, rows))
+        elseif ctype == API.SQL_C_ULONG
+            return new(newarray(UInt32, nullable, rows))
+        elseif ctype == API.SQL_C_UBIGINT
+            return new(newarray(UInt64, nullable, rows))
         elseif ctype == API.SQL_C_BIT
             return new(newarray(Bool, nullable, rows))
         elseif ctype == API.SQL_C_TYPE_DATE
@@ -389,7 +405,7 @@ jlcast(::Type{String}, bytes) = String(bytes)
 # given the SQL type as described by the driver library
 # what is the C storage needed for data transfer, and
 # final Julia type (that may involve conversions from C layout)
-function fetchtypes(x, prec)
+function fetchtypes(x, prec, unsigned::Bool=false)
     if x == API.SQL_DECIMAL
         if prec > 16
             return (API.SQL_C_CHAR, DecFP.Dec128)
@@ -404,9 +420,9 @@ function fetchtypes(x, prec)
             return (API.SQL_C_CHAR, DecFP.Dec64)
         end
     elseif x == API.SQL_SMALLINT
-        return (API.SQL_C_SSHORT, Int16)
+        return unsigned ? (API.SQL_C_USHORT, UInt16) : (API.SQL_C_SSHORT, Int16)
     elseif x == API.SQL_INTEGER
-        return (API.SQL_C_SLONG, Int32)
+        return unsigned ? (API.SQL_C_ULONG, UInt32) : (API.SQL_C_SLONG, Int32)
     elseif x == API.SQL_REAL
         return (API.SQL_C_FLOAT, Float32)
     elseif x == API.SQL_FLOAT || x == API.SQL_DOUBLE
@@ -414,9 +430,9 @@ function fetchtypes(x, prec)
     elseif x == API.SQL_BIT
         return (API.SQL_C_BIT, Bool)
     elseif x == API.SQL_TINYINT
-        return (API.SQL_C_STINYINT, Int8)
+        return unsigned ? (API.SQL_C_UTINYINT, UInt8) : (API.SQL_C_STINYINT, Int8)
     elseif x == API.SQL_BIGINT
-        return (API.SQL_C_SBIGINT, Int64)
+        return unsigned ? (API.SQL_C_UBIGINT, UInt64) : (API.SQL_C_SBIGINT, Int64)
     elseif x == API.SQL_BINARY || x == API.SQL_VARBINARY || x == API.SQL_LONGVARBINARY
         return (API.SQL_C_BINARY, Vector{UInt8})
     elseif x == API.SQL_TYPE_DATE
