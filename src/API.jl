@@ -563,18 +563,18 @@ function SQLSetStmtAttr(stmt::Ptr{Cvoid},attribute,value::Vector{SQLUSMALLINT},v
 end
 
 # Runs one block fetch with a row status array, which is how a driver reports a row it could not convert
-# (MariaDB Connector/ODBC returns SQL_SUCCESS for such a block). Returns the statuses, or `nothing` if the
-# driver does not support the array.
+# (MariaDB Connector/ODBC returns SQL_SUCCESS for such a block). Returns the SQLFetchScroll return code and the
+# statuses, or `nothing` for the statuses if the driver does not support the array.
 function fetchwithstatus(stmt::Handle, rowset)
     status = fill(SQLUSMALLINT(0), rowset)
     ok = SQLSetStmtAttr(getptr(stmt), SQL_ATTR_ROW_STATUS_PTR, status, SQL_IS_POINTER) in (SQL_SUCCESS, SQL_SUCCESS_WITH_INFO)
-    try
+    ret = try
         GC.@preserve status fetch(stmt)
     finally
         # the driver writes through the pointer on every later fetch of this statement
         ok && SQLSetStmtAttr(getptr(stmt), SQL_ATTR_ROW_STATUS_PTR, 0, SQL_IS_POINTER)
     end
-    return ok ? status : nothing
+    return ret, ok ? status : nothing
 end
 
 const SQL_FETCH_NEXT = Int16(1)

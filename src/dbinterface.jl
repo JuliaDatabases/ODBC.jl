@@ -344,6 +344,20 @@ function checkrowstatus(stmt, status, n, offset=0)
     return
 end
 
+# Upper bound on the buffers of one columnar fetch. Character buffers are sized for the declared column length
+# (4 bytes per character), not the values, so a VARCHAR(10000) column takes 40 kB per row even when it holds
+# short strings; larger results are fetched in several batches of rows.
+const FETCH_BUFFER_BYTES = Ref(64 * 2^20)
+
+# rows per columnar fetch: all `rows` when their buffers fit FETCH_BUFFER_BYTES, else as many as fit (at least 1)
+function batchrows(rows, ctypes, columnsizes)
+    rowbytes = sizeof(API.SQLLEN) * length(ctypes) # indicators
+    for (ctype, size) in zip(ctypes, columnsizes)
+        rowbytes += (ctype == API.SQL_C_CHAR || ctype == API.SQL_C_WCHAR || ctype == API.SQL_C_BINARY) ? Int(size) : 16
+    end
+    return clamp(FETCH_BUFFER_BYTES[] ÷ max(rowbytes, 1), 1, rows)
+end
+
 @noinline truncatedvalue(name, len, elsize) = error("column $name: the driver returned a $len-byte value for a $(elsize - 1)-byte column buffer; pass `iterate_rows=true` to fetch it")
 
 # takes a recently executed statement handle and handles any produced resultsets
@@ -394,66 +408,77 @@ function Cursor(stmt; iterate_rows::Bool=false, ignore_driver_row_count::Bool=fa
         columnar = false
         knownlength = rows > 0 && !ignore_driver_row_count
     else
-        rowset = rows
+        rowset = batchrows(rows, ctypes, columnsizes)
     end
     debug && println("columnar = $columnar, rowset = $rowset")
     API.setrowset(stmt, rowset)
     # we need bindings regardless of row vs. column fetching
     bindings = getbindings(stmt, columnar, ctypes, sqltypes, columnsizes, nullables, longtexts, rowset)
     if columnar && cols > 0
-        # will be populated by call to SQLFetchScroll
+        columns = AbstractVector[Vector{types[i]}(undef, 0) for i = 1:cols]
+        # will be populated by each call to SQLFetchScroll
         rowsfetchedref = API.setrowsfetched(stmt)
-        status = API.fetchwithstatus(stmt, rowset)
-        rowsfetched = rowsfetchedref[]
-        debug && @show rowsfetched
-        checkrowstatus(stmt, status, rowsfetched)
-        columns = Vector{AbstractVector}(undef, cols)
-        for (i, binding) in enumerate(bindings)
-            ctype = binding.valuetype
-            if ctype == API.SQL_C_CHAR || ctype == API.SQL_C_WCHAR || ctype == API.SQL_C_BINARY
-                T = types[i]
-                A = Vector{T}(undef, rowsfetched)
-                data = binding.value.buffer::Vector{UInt8}
-                inds = binding.strlen_or_indptr
-                cur = 1
-                elsize = columnsizes[i]
-                for j = 1:rowsfetched
-                    @inbounds ind = inds[j]
-                    # a truncated value reports its full length, which runs past its slot in `data`
-                    (ind == API.SQL_NULL_DATA || 0 <= ind < elsize) || truncatedvalue(names[i], ind, elsize)
-                    A[j] = ind == API.SQL_NULL_DATA ? missing : jlcast(Base.nonmissingtype(T), unsafe_wrap(Array, pointer(data, cur), ind))
-                    cur += elsize
-                end
-                columns[i] = A
-            elseif ctype == API.SQL_C_TYPE_DATE || ctype == API.SQL_C_TYPE_TIME || ctype == API.SQL_C_TYPE_TIMESTAMP || ctype == API.SQL_C_GUID
-                specialize(binding.value.buffer) do data
-                    T = types[i]
-                    A = Vector{T}(undef, rowsfetched)
-                    inds = binding.strlen_or_indptr
-                    @simd for j = 1:rowsfetched
-                        @inbounds A[j] = ifelse(inds[j] == API.SQL_NULL_DATA, missing, Base.nonmissingtype(T)(data[j]))
-                    end
-                    columns[i] = A
-                end
-            else
-                if nullables[i] == API.SQL_NO_NULLS
-                    columns[i] = copy(binding.value.buffer)
-                else
-                    specialize(binding.value.buffer) do A
-                        inds = binding.strlen_or_indptr
-                        @simd for j = 1:rowsfetched
-                            @inbounds A[j] = ifelse(inds[j] == API.SQL_NULL_DATA, missing, A[j])
-                        end
-                        columns[i] = A
-                    end
-                end
+        fetched = 0
+        # fetch until the driver reports no more rows: its row count may be an estimate
+        while true
+            ret, status = API.fetchwithstatus(stmt, rowset)
+            ret == API.SQL_NO_DATA && break
+            rowsfetched = Int(rowsfetchedref[])
+            debug && @show rowsfetched
+            checkrowstatus(stmt, status, rowsfetched, fetched)
+            for (i, binding) in enumerate(bindings)
+                A = batchcolumn(binding, types[i], rowsfetched, columnsizes[i], names[i])
+                # the buffers are reused by the next batch, so every batch is copied out of them
+                columns[i] = fetched == 0 ? A : append!(columns[i], A)
             end
+            fetched += rowsfetched
+            rowsfetched == 0 && break
         end
     else
         columns = AbstractVector[]
     end
     lookup = Dict(nm => i for (i, nm) in enumerate(names))
     return Cursor{columnar, knownlength}(stmt, rows, cols, names, types, lookup, 0, 1, bindings, columns, metadata)
+end
+
+# the first `n` fetched values of a column binding as a new vector of the column's type `T`
+function batchcolumn(binding, T, n, elsize, name)
+    ctype = binding.valuetype
+    inds = binding.strlen_or_indptr
+    if ctype == API.SQL_C_CHAR || ctype == API.SQL_C_WCHAR || ctype == API.SQL_C_BINARY
+        A = Vector{T}(undef, n)
+        data = binding.value.buffer::Vector{UInt8}
+        cur = 1
+        for j = 1:n
+            @inbounds ind = inds[j]
+            # a truncated value reports its full length, which runs past its slot in `data`
+            (ind == API.SQL_NULL_DATA || 0 <= ind < elsize) || truncatedvalue(name, ind, elsize)
+            A[j] = ind == API.SQL_NULL_DATA ? missing : jlcast(Base.nonmissingtype(T), unsafe_wrap(Array, pointer(data, cur), ind))
+            cur += elsize
+        end
+        return A
+    elseif ctype == API.SQL_C_TYPE_DATE || ctype == API.SQL_C_TYPE_TIME || ctype == API.SQL_C_TYPE_TIMESTAMP || ctype == API.SQL_C_GUID
+        return specialize(binding.value.buffer) do data
+            A = Vector{T}(undef, n)
+            @simd for j = 1:n
+                @inbounds A[j] = ifelse(inds[j] == API.SQL_NULL_DATA, missing, Base.nonmissingtype(T)(data[j]))
+            end
+            return A
+        end
+    else
+        # numeric buffers already have the column's element type
+        return specialize(binding.value.buffer) do data
+            A = similar(data, n)
+            if eltype(data) >: Missing
+                @simd for j = 1:n
+                    @inbounds A[j] = ifelse(inds[j] == API.SQL_NULL_DATA, missing, data[j])
+                end
+            else
+                copyto!(A, 1, data, 1, n)
+            end
+            return A
+        end
+    end
 end
 
 """

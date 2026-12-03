@@ -555,6 +555,39 @@ stmt = DBInterface.prepare(conn, "select 2 as x")
 DBInterface.close!(stmt)
 
 
+# a columnar result whose buffers exceed ODBC.FETCH_BUFFER_BYTES is fetched in batches of rows: buffers are sized for the
+# declared column length, so one VARCHAR(10000) column of short strings needed 40 kB per row for the whole result
+DBInterface.execute(conn, "CREATE TABLE batch_check (id INT NOT NULL, n INT, s VARCHAR(1000) CHARACTER SET utf8mb4, d DATE, w VARCHAR(10000))")
+DBInterface.execute(conn, "INSERT INTO batch_check SELECT seq, IF(seq % 7 = 0, NULL, seq), IF(seq % 5 = 0, NULL, REPEAT('é', seq % 9)), IF(seq % 3 = 0, NULL, '2020-01-01' + INTERVAL seq DAY), 'w' FROM seq_1_to_20000")
+fetch_batch_check() = columntable(DBInterface.execute(conn, "select id, n, s, d from batch_check where id <= 1000 order by id"))
+let default = ODBC.FETCH_BUFFER_BYTES[]
+    try
+        ODBC.FETCH_BUFFER_BYTES[] = 100_000 # about 24 rows per batch
+        local ret = fetch_batch_check()
+        @test ret.id == 1:1000
+        @test isequal(ret.n, [i % 7 == 0 ? missing : i for i in 1:1000])
+        @test isequal(ret.s, [i % 5 == 0 ? missing : "é"^(i % 9) for i in 1:1000])
+        @test isequal(ret.d, [i % 3 == 0 ? missing : Date(2020, 1, 1) + Day(i) for i in 1:1000])
+        @test isequal(fetch_batch_check(), ret)
+        # a row error in a later batch names its row in the whole result
+        DBInterface.execute(conn, "CREATE TABLE batch_error_check (id INT, t TIME)")
+        DBInterface.execute(conn, "INSERT INTO batch_error_check SELECT seq, IF(seq = 900, '25:00:00', '01:00:00') FROM seq_1_to_1000")
+        err = try
+            DBInterface.execute(conn, "select t from batch_error_check order by id") |> columntable
+        catch e
+            e
+        end
+        # an ErrorException is the driver's row error; TIME values parsed by ODBC.jl raise an ArgumentError instead
+        @test err isa Exception
+        err isa ErrorException && @test startswith(err.msg, "row 900:")
+    finally
+        ODBC.FETCH_BUFFER_BYTES[] = default
+    end
+end
+fetch_wide() = columntable(DBInterface.execute(conn, "select w from batch_check"))
+@test length(fetch_wide().w) == 20000
+@test (@allocated fetch_wide()) < 4 * ODBC.FETCH_BUFFER_BYTES[] # 20000 rows x 40 kB = 800 MB in one batch
+
 # a DateTime parameter declares millisecond precision: SQL Server rejects fractional seconds beyond its DecimalDigits
 stmt = DBInterface.prepare(conn, "select ? as value")
 @test ODBC.decimaldigits(ODBC.Binding(stmt.stmt, DateTime(2020, 1, 2, 3, 4, 5, 678), 1).value) == 3
