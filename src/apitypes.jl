@@ -14,7 +14,17 @@ Base.zero(::Type{SQLDate}) = SQLDate()
 import Base: ==
 ==(x::SQLDate, y::Dates.Date) = x.year == Dates.year(y) && x.month == Dates.month(y) && x.day == Dates.day(y)
 ==(y::Dates.Date, x::SQLDate) = x.year == Dates.year(y) && x.month == Dates.month(y) && x.day == Dates.day(y)
-Dates.Date(x::SQLDate) = Date(Dates.UTD(Dates.totaldays(x.year, max(x.month, 1), x.day)))
+# An all-zero struct is what a columnar buffer holds for a NULL value, which is never read; any other struct must be
+# a valid date: MariaDB returns invalid dates such as 2020-00-00 or 2020-02-31 as they are stored, and the
+# arithmetic below would otherwise roll them over to 2019-12-31 or 2020-03-02.
+isnullplaceholder(x) = x == typeof(x)()
+@noinline invalidvalue(kind, x) = throw(ArgumentError("the driver returned $kind $(x.year)-$(x.month)-$(x.day)" *
+    (x isa SQLTimestamp ? " $(x.hour):$(x.minute):$(x.second).$(x.fraction)" : "") * ", which is not a valid $kind"))
+validdate(y, m, d) = 1 <= m <= 12 && 1 <= d <= Dates.daysinmonth(y, m)
+function Dates.Date(x::SQLDate)
+    isnullplaceholder(x) || validdate(x.year, x.month, x.day) || invalidvalue("date", x)
+    return Date(Dates.UTD(Dates.totaldays(x.year, max(x.month, 1), x.day)))
+end
 
 struct SQLTime <: Dates.AbstractTime
     hour::Int16
@@ -51,7 +61,11 @@ Base.zero(::Type{SQLTimestamp}) = SQLTimestamp()
                                    x.hour == Dates.hour(y) && x.minute == Dates.minute(y) && x.second == Dates.second(y)
 ==(y::Dates.DateTime, x::SQLTimestamp) = x.year == Dates.year(y) && x.month == Dates.month(y) && x.day == Dates.day(y) &&
                                x.hour == Dates.hour(y) && x.minute == Dates.minute(y) && x.second == Dates.second(y)
-Dates.DateTime(x::SQLTimestamp) = DateTime(Dates.UTM((x.fraction ÷ 1_000_000) + 1000 * (x.second + 60 * x.minute + 3600 * x.hour + 86400 * Dates.totaldays(x.year, max(x.month, 1), x.day))))
+function Dates.DateTime(x::SQLTimestamp)
+    isnullplaceholder(x) || (validdate(x.year, x.month, x.day) && 0 <= x.hour <= 23 && 0 <= x.minute <= 59 &&
+        0 <= x.second <= 59 && 0 <= x.fraction <= 999_999_999) || invalidvalue("timestamp", x)
+    return DateTime(Dates.UTM((x.fraction ÷ 1_000_000) + 1000 * (x.second + 60 * x.minute + 3600 * x.hour + 86400 * Dates.totaldays(x.year, max(x.month, 1), x.day))))
+end
 
 # SQLGUID is the SQL_C_GUID transfer struct: Data1/Data2/Data3 are native-endian integers and Data4 is 8 raw bytes,
 # so on little-endian machines its 16 bytes are not the big-endian byte order of a `UUID` (#366)

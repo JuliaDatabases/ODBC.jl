@@ -191,7 +191,7 @@ expected = (
   ID         = Union{Missing, Int32}[1, 2, 3, 4],
   OfficeNo   = Union{Missing, Int8}[1, 1, 1, 1],
   DeptNo     = Union{Missing, Int16}[2, 2, 2, 2],
-  EmpNo      = Union{Missing, Int64}[1301, 1422, 1567, 3200],
+  EmpNo      = Union{Missing, UInt64}[1301, 1422, 1567, 3200],
   Wage       = Union{Missing, Float32}[3.14, 3.14, 3.14, 3.14],
   Salary     = Union{Missing, Float64}[10000.5, 20000.25, 30000.0, 15000.5],
   Rate       = Union{Missing, Dec64}[d64"1.001", d64"2.002", d64"3.003", d64"2.5"],
@@ -408,6 +408,16 @@ DBInterface.execute(conn, "INSERT INTO big_decimal (`dec`) VALUES (1234567890123
 ret = DBInterface.execute(conn, "select * from big_decimal") |> columntable
 @test ret.dec[1] == d128"1.2345678901234567891e17"
 
+# a decimal with no integer digits is written with a leading 0, which the columnar buffer must hold
+DBInterface.execute(conn, "CREATE TABLE decimal_width (id INT, a DECIMAL(5,5), b DECIMAL(16,16) NOT NULL, c DECIMAL(3,1))")
+DBInterface.execute(conn, "INSERT INTO decimal_width VALUES (1, -0.12345, -0.1234567890123456, -99.9), (2, 0.5, 0.9999999999999999, NULL)")
+@test DBInterface.execute(conn, "select a, b, c from decimal_width") isa ODBC.Cursor{true}
+for kw in ((;), (iterate_rows=true,))
+    local ret = DBInterface.execute(conn, "select a, b, c from decimal_width order by id"; kw...) |> columntable
+    @test isequal(ret, (a=Union{Missing, Dec64}[d64"-0.12345", d64"0.5"], b=Dec64[d64"-0.1234567890123456", d64"0.9999999999999999"],
+        c=Union{Missing, Dec64}[d64"-99.9", missing]))
+end
+
 ret = ODBC.tables(conn, tablename="emp%") |> columntable
 @test ret.TABLE_NAME == ["Employee", "Employee2", "Employee_copy"]
 ret = ODBC.columns(conn, tablename="emp%", columnname="望研") |> columntable
@@ -445,6 +455,19 @@ let u = UUID("99685768-257e-462e-a29f-e6902550f030"), g = ODBC.API.SQLGUID(u)
     @test sprint(show, g) == sprint(show, u)
 end
 
+# MariaDB returns invalid dates as stored (zero month or day, February 31); they raise instead of rolling over
+DBInterface.execute(conn, "SET SESSION sql_mode = 'ALLOW_INVALID_DATES'")
+DBInterface.execute(conn, "CREATE TABLE invalid_date_check (id INT, d DATE, t DATETIME)")
+DBInterface.execute(conn, "INSERT INTO invalid_date_check VALUES (1, '2020-01-02', '2020-01-02 03:04:05'), (2, NULL, NULL), (3, '2020-00-00', '2020-00-00 10:00:00'), (4, '2020-02-31', '2020-02-31 10:00:00')")
+DBInterface.execute(conn, "SET SESSION sql_mode = DEFAULT")
+for kw in ((;), (iterate_rows=true,))
+    @test isequal(columntable(DBInterface.execute(conn, "select d, t from invalid_date_check where id <= 2 order by id"; kw...)),
+        (d=[Date(2020, 1, 2), missing], t=[DateTime(2020, 1, 2, 3, 4, 5), missing]))
+    for id in (3, 4), col in ("d", "t")
+        @test_throws ArgumentError columntable(DBInterface.execute(conn, "select $col from invalid_date_check where id = $id"; kw...))
+    end
+end
+
 # #393/#356: string/binary parameters longer than 8000 bytes bind with ColumnSize = 0
 DBInterface.execute(conn, "CREATE TABLE big_params (id INT, t LONGTEXT CHARACTER SET utf8mb4, b LONGBLOB)")
 stmt = DBInterface.prepare(conn, "INSERT INTO big_params VALUES (?, ?, ?)")
@@ -480,6 +503,24 @@ ret = DBInterface.execute(conn, "select * from big_params order by id") |> colum
     @test text == bigtext
 end
 
+# TIME values keep their fractional seconds (SQL_TIME_STRUCT has none), and times that are not a time of day raise
+DBInterface.execute(conn, "CREATE TABLE time_check (id INT, t TIME(6), u TIME NOT NULL)")
+DBInterface.execute(conn, "INSERT INTO time_check VALUES (1, '12:34:56.789123', '00:00:00'), (2, '23:59:59.999999', '23:59:59'), (3, NULL, '08:00:00')")
+for kw in ((;), (iterate_rows=true,))
+    local ret = DBInterface.execute(conn, "select t, u from time_check order by id"; kw...) |> columntable
+    @test isequal(ret, (t=Union{Missing, Time}[Time(12, 34, 56, 789, 123), Time(23, 59, 59, 999, 999), missing], u=Time[Time(0), Time(23, 59, 59), Time(8)]))
+end
+DBInterface.execute(conn, "INSERT INTO time_check VALUES (4, '-01:00:00', '24:00:00')")
+for kw in ((;), (iterate_rows=true,))
+    @test_throws ArgumentError DBInterface.execute(conn, "select t from time_check where id = 4"; kw...) |> columntable
+    @test_throws ArgumentError DBInterface.execute(conn, "select u from time_check where id = 4"; kw...) |> columntable
+end
+@test ODBC.parsetime(b"7:05") == Time(7, 5)
+@test ODBC.parsetime(b"01:02:03.1234567891") == Time(1, 2, 3, 123, 456, 789)
+for bad in (b"", b"12", b"12:3", b"123:00:00", b"12:00:00.", b"12:00:00 ", b"12:60:00", b"838:59:59")
+    @test ODBC.parsetime(bad) === nothing
+end
+
 # #337: a failing SQLGetData (here: no row fetched yet, 24000 from the driver manager) raises instead of returning garbage
 cursor = DBInterface.execute(conn, "select * from Employee"; iterate_rows=true)
 @test_throws ErrorException ODBC.getdata(cursor.stmt, 1, cursor.bindings[1])
@@ -489,7 +530,25 @@ tbl = (a=[SubString("hello", 1, 3), SubString("world", 2, 4)], b=UInt8[1, 2], c=
        f=[missing, missing], g=Float32[1.5, 2.5], h=Float64[3.5, 4.5])
 ODBC.load(tbl, conn, "load_types")
 ret = DBInterface.execute(conn, "select * from load_types") |> columntable
-@test isequal(ret, (a=["hel", "orl"], b=Int8[1, 2], c=Int16[3, 4], d=Int32[5, 6], e=Int64[7, 8], f=[missing, missing], g=Float32[1.5, 2.5], h=[3.5, 4.5]))
+@test isequal(ret, (a=["hel", "orl"], b=UInt8[1, 2], c=UInt16[3, 4], d=UInt32[5, 6], e=UInt64[7, 8], f=[missing, missing], g=Float32[1.5, 2.5], h=[3.5, 4.5]))
+# unsigned columns are created unsigned, so values past the signed range load (TINYINT failed at 200)
+tbl = (a=UInt8[200, 255], b=UInt16[40000, 65535], c=UInt32[3_000_000_000, typemax(UInt32)], d=UInt64[UInt64(2)^63, typemax(UInt64)])
+ODBC.load(tbl, conn, "load_unsigned")
+@test columntable(DBInterface.execute(conn, "select * from load_unsigned")) == tbl
+@test (DBInterface.execute(conn, "select ? as a, ? as b", (typemax(UInt16), typemax(UInt32))) |> columntable) == (a=[typemax(UInt16)], b=[typemax(UInt32)])
+# parameters declare a SQL type that holds every value of the unsigned type
+@test ODBC.bindtypes(UInt8(200)) == (ODBC.API.SQL_C_UTINYINT, ODBC.API.SQL_SMALLINT)
+@test ODBC.bindtypes(UInt16(40000)) == (ODBC.API.SQL_C_USHORT, ODBC.API.SQL_INTEGER)
+@test ODBC.bindtypes(UInt32(3_000_000_000)) == (ODBC.API.SQL_C_ULONG, ODBC.API.SQL_BIGINT)
+
+# unsigned columns read as unsigned integers: the signed C types wrapped values past typemax (TINYINT UNSIGNED 200 was -56)
+DBInterface.execute(conn, "CREATE TABLE unsigned_check (id INT, a TINYINT UNSIGNED, b SMALLINT UNSIGNED, c INT UNSIGNED, d BIGINT UNSIGNED, e TINYINT UNSIGNED NOT NULL)")
+DBInterface.execute(conn, "INSERT INTO unsigned_check VALUES (1, 200, 65535, 4294967295, 18446744073709551615, 255), (2, NULL, NULL, NULL, NULL, 0)")
+for kw in ((;), (iterate_rows=true,))
+    local ret = DBInterface.execute(conn, "select a, b, c, d, e from unsigned_check order by id"; kw...) |> columntable
+    @test isequal(ret, (a=Union{Missing, UInt8}[200, missing], b=Union{Missing, UInt16}[65535, missing],
+        c=Union{Missing, UInt32}[4294967295, missing], d=Union{Missing, UInt64}[18446744073709551615, missing], e=UInt8[255, 0]))
+end
 
 # strings and blobs round trip exactly in both fetch modes: empty values and NULs are data, not terminators
 DBInterface.execute(conn, "CREATE TABLE nul_check (id INT, s VARCHAR(20), t TEXT, b VARBINARY(10))")

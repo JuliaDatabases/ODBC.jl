@@ -360,6 +360,19 @@ end
 
 @noinline truncatedvalue(name, len, elsize) = error("column $name: the driver returned a $len-byte value for a $(elsize - 1)-byte column buffer; pass `iterate_rows=true` to fetch it")
 
+# converts the `length(A)` variable-length values in a columnar buffer; a function barrier, so the loop is compiled for `T`
+function fillvalues!(A::Vector{T}, ::Type{S}, data, inds, elsize, name) where {T, S}
+    cur = 1
+    for j = 1:length(A)
+        @inbounds ind = inds[j]
+        # a truncated value reports its full length, which runs past its slot in `data`
+        (ind == API.SQL_NULL_DATA || 0 <= ind < elsize) || truncatedvalue(name, ind, elsize)
+        A[j] = ind == API.SQL_NULL_DATA ? missing : jlcast(S, unsafe_wrap(Array, pointer(data, cur), ind))
+        cur += elsize
+    end
+    return A
+end
+
 # takes a recently executed statement handle and handles any produced resultsets
 function Cursor(stmt; iterate_rows::Bool=false, ignore_driver_row_count::Bool=false, normalizenames::Bool=false, debug::Bool=false)
     rows = API.numrows(stmt)
@@ -381,7 +394,9 @@ function Cursor(stmt; iterate_rows::Bool=false, ignore_driver_row_count::Bool=fa
         nm = API.str(cname, namelengths[i])
         names[i] = normalizenames ? normalizename(nm) : Symbol(nm)
         sqltype = sqltypes[i]
-        ctype, jltype = fetchtypes(sqltype, columnsizes[i])
+        # integer columns can be unsigned (MySQL/MariaDB UNSIGNED, SQL Server tinyint, PostgreSQL oid)
+        unsigned = sqltype in (API.SQL_TINYINT, API.SQL_SMALLINT, API.SQL_INTEGER, API.SQL_BIGINT) && API.isunsigned(stmt, i)
+        ctype, jltype = fetchtypes(sqltype, columnsizes[i], unsigned)
         ctypes[i] = ctype
         types[i] = nullables[i] == API.SQL_NO_NULLS ? jltype : Union{Missing, jltype}
         # Some drivers return 0 size for variable length or large fields
@@ -392,7 +407,9 @@ function Cursor(stmt; iterate_rows::Bool=false, ignore_driver_row_count::Bool=fa
                 columnsizes[i] = 255
             end
             if sqltype == API.SQL_DECIMAL || sqltype == API.SQL_NUMERIC
-                columnsizes[i] += 3 # 3 bytes for \0 + sign + decimal point
+                # the precision counts digits only: add the sign, the decimal point, the leading 0 of a value with no
+                # integer digits (DECIMAL(5,5) -0.12345 is "-0.12345"), and \0
+                columnsizes[i] += 4
             elseif ctype == API.SQL_C_CHAR
                 # character column sizes count characters; UTF-8 takes up to 4 bytes each, plus \0
                 columnsizes[i] = 4 * columnsizes[i] + 1
@@ -446,17 +463,7 @@ function batchcolumn(binding, T, n, elsize, name)
     ctype = binding.valuetype
     inds = binding.strlen_or_indptr
     if ctype == API.SQL_C_CHAR || ctype == API.SQL_C_WCHAR || ctype == API.SQL_C_BINARY
-        A = Vector{T}(undef, n)
-        data = binding.value.buffer::Vector{UInt8}
-        cur = 1
-        for j = 1:n
-            @inbounds ind = inds[j]
-            # a truncated value reports its full length, which runs past its slot in `data`
-            (ind == API.SQL_NULL_DATA || 0 <= ind < elsize) || truncatedvalue(name, ind, elsize)
-            A[j] = ind == API.SQL_NULL_DATA ? missing : jlcast(Base.nonmissingtype(T), unsafe_wrap(Array, pointer(data, cur), ind))
-            cur += elsize
-        end
-        return A
+        return fillvalues!(Vector{T}(undef, n), Base.nonmissingtype(T), binding.value.buffer::Vector{UInt8}, inds, elsize, name)
     elseif ctype == API.SQL_C_TYPE_DATE || ctype == API.SQL_C_TYPE_TIME || ctype == API.SQL_C_TYPE_TIMESTAMP || ctype == API.SQL_C_GUID
         return specialize(binding.value.buffer) do data
             A = Vector{T}(undef, n)
